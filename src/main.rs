@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow}; // Added anyhow for manual errors
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser};
 use crossbeam_channel::{bounded, TryRecvError};
 use crossterm::{
@@ -9,7 +9,7 @@ use crossterm::{
 use rusqlite::{params, Connection};
 use sha1::{Digest, Sha1};
 use std::fs::{self, File};
-use std::io::{self, Write, Read}; // Added Read for manual buffer hashing
+use std::io::{self, Write, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,8 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
-// ... [Args, FileRecord, StatUpdate, Recorder Trait remain the same] ...
-
+// --- CLI Argument Parsing ---
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
@@ -34,6 +33,7 @@ struct Args {
     db_path: Option<PathBuf>,
 }
 
+// --- Data Structures ---
 #[derive(Debug, Clone)]
 struct FileRecord {
     path: String,
@@ -46,6 +46,7 @@ enum StatUpdate {
     FileProcessed(u64),
 }
 
+// --- Recorder Trait & Implementations ---
 trait Recorder: Send {
     fn record(&mut self, entry: FileRecord) -> Result<()>;
     fn finish(&mut self, interrupted: bool) -> Result<()>;
@@ -121,7 +122,7 @@ impl Recorder for SqliteRecorder {
 
     fn finish(&mut self, interrupted: bool) -> Result<()> {
         self.check_commit(true)?; 
-        let _ = self.conn.execute("COMMIT", []); // Ignore error if no transaction open
+        let _ = self.conn.execute("COMMIT", []);
         let end_time = chrono::Utc::now().to_rfc3339();
         self.conn.execute("UPDATE run_meta SET end_time = ?1, interrupted = ?2 WHERE id = ?3", params![end_time, interrupted, self.run_id])?;
         let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
@@ -129,29 +130,7 @@ impl Recorder for SqliteRecorder {
     }
 }
 
-// --- UPDATED HELPER: Interruptible Hashing ---
-
-fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>) -> Result<(String, u64)> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha1::new();
-    let mut buffer = [0u8; 16384]; // 16KB chunks
-    let mut total_size = 0u64;
-
-    loop {
-        // Check shutdown flag every 16KB
-        if !running.load(Ordering::Relaxed) {
-            return Err(anyhow!("Interrupted"));
-        }
-
-        let n = file.read(&mut buffer)?;
-        if n == 0 { break; }
-        hasher.update(&buffer[..n]);
-        total_size += n as u64;
-    }
-
-    let hash = hasher.finalize();
-    Ok((hex::encode(hash), total_size))
-}
+// --- Helper Functions ---
 
 fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
@@ -162,6 +141,29 @@ fn format_bytes(bytes: u64) -> String {
     else if bytes >= KB { format!("{:.2} KB", bytes as f64 / KB as f64) }
     else { format!("{} B", bytes) }
 }
+
+fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>) -> Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha1::new();
+    let mut buffer = [0u8; 16384]; // 16KB chunks
+    let mut total_size = 0u64;
+
+    loop {
+        // Fast shutdown check during heavy I/O
+        if !running.load(Ordering::Relaxed) {
+            return Err(anyhow!("Interrupted"));
+        }
+        let n = file.read(&mut buffer)?;
+        if n == 0 { break; }
+        hasher.update(&buffer[..n]);
+        total_size += n as u64;
+    }
+
+    let hash = hasher.finalize();
+    Ok((hex::encode(hash), total_size))
+}
+
+// --- Main ---
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -174,7 +176,6 @@ fn main() -> Result<()> {
     let global_start = Instant::now();
     let running = Arc::new(AtomicBool::new(true));
 
-    // Signal handler
     let r = running.clone();
     ctrlc::set_handler(move || {
         r.store(false, Ordering::SeqCst);
@@ -184,7 +185,7 @@ fn main() -> Result<()> {
     let (rec_tx, rec_rx) = bounded::<Option<FileRecord>>(1024);
     let (stat_tx, stat_rx) = bounded::<StatUpdate>(1024);
 
-    // 1. Recorder Thread (unchanged, but cleanup logic in finish is key)
+    // 1. Recorder Thread
     let rec_handle = thread::spawn({
         let db_path = args.db_path.clone();
         let csv_path = args.csv_path.clone();
@@ -206,23 +207,26 @@ fn main() -> Result<()> {
         }
     });
 
-    // 2. Ticker Thread (Modified for faster exit)
+    // 2. Ticker Thread: MODIFIED for Instant vs Average Rate
     let ticker_handle = thread::spawn({
         let is_tty = atty::is(atty::Stream::Stdout);
         let running_flag = running.clone();
         move || {
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
+            let mut last_tick_time = Instant::now(); // For instant rate calc
             let mut stdout = io::stdout();
 
-            // Exit loop if running_flag is false OR channel disconnects
             while running_flag.load(Ordering::Relaxed) {
+                let mut sample_bytes = 0u64; // Bytes in this specific sample window
                 let mut had_update = false;
+
                 loop {
                     match stat_rx.try_recv() {
                         Ok(StatUpdate::FileProcessed(b)) => {
                             total_files += 1;
                             total_bytes += b;
+                            sample_bytes += b; // Accumulate bytes for instant rate
                             had_update = true;
                         },
                         Err(TryRecvError::Empty) => break,
@@ -230,10 +234,24 @@ fn main() -> Result<()> {
                     }
                 }
 
+                let now = Instant::now();
+                let tick_duration = now.duration_since(last_tick_time).as_secs_f64();
+                last_tick_time = now;
+
                 let elapsed = global_start.elapsed().as_secs_f64();
-                let rate = if elapsed > 0.1 { total_bytes as f64 / elapsed } else { 0.0 };
-                let msg = format!("Time: {:.1}s | Files: {} | Size: {} | Rate: {}/s", 
-                    elapsed, total_files, format_bytes(total_bytes), format_bytes(rate as u64));
+                
+                // Calculate rates
+                let avg_rate = if elapsed > 0.1 { total_bytes as f64 / elapsed } else { 0.0 };
+                let inst_rate = if tick_duration > 0.0 { sample_bytes as f64 / tick_duration } else { 0.0 };
+
+                let msg = format!(
+                    "Time: {:.1}s | Files: {} | Size: {} | Avg: {}/s | Inst: {}/s",
+                    elapsed,
+                    total_files,
+                    format_bytes(total_bytes),
+                    format_bytes(avg_rate as u64),
+                    format_bytes(inst_rate as u64)
+                );
 
                 if is_tty {
                     let _ = stdout.execute(Clear(ClearType::CurrentLine));
@@ -248,7 +266,7 @@ fn main() -> Result<()> {
         }
     });
 
-    // 3. Worker Threads (Modified to check flag before and DURING hashing)
+    // 3. Worker Threads
     let mut worker_handles = Vec::new();
     for _ in 0..worker_count {
         let p_rx = path_rx.clone();
@@ -259,7 +277,6 @@ fn main() -> Result<()> {
 
         worker_handles.push(thread::spawn(move || {
             for path in p_rx {
-                // Exit if stop signal received
                 if !running_flag.load(Ordering::Relaxed) { break; }
 
                 let modified_time = fs::metadata(&path).and_then(|m| m.modified())
@@ -276,17 +293,15 @@ fn main() -> Result<()> {
                             sha1,
                         }));
                     }
-                    Err(e) => {
-                        if verbosity >= 1 && running_flag.load(Ordering::Relaxed) {
-                            eprintln!("\nError scanning {}: {}", path.display(), e);
-                        }
+                    Err(_) => { // Quiet on interruption
+                        if !running_flag.load(Ordering::Relaxed) { break; }
                     }
                 }
             }
         }));
     }
 
-    // 4. Main Thread: Walk Directory (Modified check)
+    // 4. Main Thread: Walk Directory
     for entry in WalkDir::new(&args.top_dir) {
         if !running.load(Ordering::SeqCst) { break; }
         if let Ok(e) = entry {
@@ -296,8 +311,8 @@ fn main() -> Result<()> {
         }
     }
 
-    // Shutdown
-    drop(path_tx); // Signals workers to finish existing tasks
+    // Shutdown Sequence
+    drop(path_tx);
     for h in worker_handles { let _ = h.join(); }
     drop(rec_tx);
     drop(stat_tx);
@@ -306,7 +321,7 @@ fn main() -> Result<()> {
 
     match rec_handle.join() {
         Ok(Ok(_)) => (),
-        Ok(Err(e)) => eprintln!("Recorder error: {}", e),
+        Ok(Err(e)) => eprintln!("Recorder error: {:#}", e),
         Err(_) => eprintln!("Recorder panicked"),
     }
 
