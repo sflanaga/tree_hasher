@@ -25,8 +25,13 @@ struct Args {
     #[arg(index = 1)]
     top_dir: PathBuf,
 
+    /// worker thread count for sha1 computers
     #[arg(short = 'w', long)]
     workers: Option<usize>,
+    
+    /// Ticker update interval in milliseconds
+    #[arg(short = 'i', long, default_value_t = 100)]
+    interval: u64,
 
     #[arg(short = 'v', long, default_value_t = 0)]
     verbosity: u8,
@@ -256,6 +261,7 @@ fn main() -> Result<()> {
     let ticker_handle = thread::spawn({
         let is_tty = atty::is(atty::Stream::Stdout);
         let running_flag = running.clone();
+        let interval = args.interval;
         move || {
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
@@ -305,7 +311,7 @@ fn main() -> Result<()> {
                     println!("{}", msg);
                 }
 
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(interval));
             }
         }
     });
