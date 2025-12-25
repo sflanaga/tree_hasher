@@ -21,14 +21,19 @@ use walkdir::WalkDir;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
+    /// Top directory to walk
     #[arg(index = 1)]
     top_dir: PathBuf,
+
     #[arg(short = 'w', long)]
     workers: Option<usize>,
+
     #[arg(short = 'v', long, default_value_t = 0)]
     verbosity: u8,
+
     #[arg(short = 'c', long, group = "output")]
     csv_path: Option<PathBuf>,
+
     #[arg(short = 'd', long, group = "output")]
     db_path: Option<PathBuf>,
 }
@@ -86,14 +91,43 @@ struct SqliteRecorder {
 impl SqliteRecorder {
     fn new(path: &Path, top_dir: &Path) -> Result<Self> {
         let mut conn = Connection::open(path).context("Failed to open SQLite DB")?;
+        
+        // Performance optimizations
         conn.query_row("PRAGMA journal_mode = WAL;", [], |_| Ok(())).context("Failed to set WAL")?;
         conn.execute("PRAGMA synchronous = NORMAL;", []).context("Failed to set synchronous")?;
 
-        conn.execute("CREATE TABLE IF NOT EXISTS run_meta (id INTEGER PRIMARY KEY, top_dir TEXT, start_time TEXT, end_time TEXT, interrupted BOOLEAN)", [])?;
-        conn.execute("CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, run_id INTEGER, path TEXT, size_bytes INTEGER, modified_time TEXT, sha1 TEXT)", [])?;
+        // run_meta stores the context of the run (root directory)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS run_meta (
+                id INTEGER PRIMARY KEY,
+                top_dir TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT,
+                interrupted BOOLEAN
+            )",
+            [],
+        ).context("Failed to create run_meta table")?;
+
+        // files table stores full paths as-is
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS files (
+                id INTEGER PRIMARY KEY,
+                run_id INTEGER,
+                path TEXT NOT NULL,
+                size_bytes INTEGER,
+                modified_time TEXT,
+                sha1 TEXT,
+                FOREIGN KEY(run_id) REFERENCES run_meta(id)
+            )",
+            [],
+        ).context("Failed to create files table")?;
 
         let start_time = chrono::Utc::now().to_rfc3339();
-        conn.execute("INSERT INTO run_meta (top_dir, start_time, interrupted) VALUES (?1, ?2, ?3)", params![top_dir.to_string_lossy(), start_time, false])?;
+        conn.execute(
+            "INSERT INTO run_meta (top_dir, start_time, interrupted) VALUES (?1, ?2, ?3)",
+            params![top_dir.to_string_lossy(), start_time, false],
+        ).context("Failed to insert initial run_meta")?;
+        
         let run_id = conn.last_insert_rowid();
         conn.execute("BEGIN TRANSACTION", [])?;
 
@@ -113,8 +147,10 @@ impl SqliteRecorder {
 
 impl Recorder for SqliteRecorder {
     fn record(&mut self, entry: FileRecord) -> Result<()> {
-        self.conn.execute("INSERT INTO files (run_id, path, size_bytes, modified_time, sha1) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![self.run_id, entry.path, entry.size, entry.modified, entry.sha1])?;
+        self.conn.execute(
+            "INSERT INTO files (run_id, path, size_bytes, modified_time, sha1) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![self.run_id, entry.path, entry.size, entry.modified, entry.sha1],
+        )?;
         self.pending_records += 1;
         self.check_commit(false)?;
         Ok(())
@@ -122,9 +158,13 @@ impl Recorder for SqliteRecorder {
 
     fn finish(&mut self, interrupted: bool) -> Result<()> {
         self.check_commit(true)?; 
-        let _ = self.conn.execute("COMMIT", []);
+        let _ = self.conn.execute("COMMIT", []); 
         let end_time = chrono::Utc::now().to_rfc3339();
-        self.conn.execute("UPDATE run_meta SET end_time = ?1, interrupted = ?2 WHERE id = ?3", params![end_time, interrupted, self.run_id])?;
+        self.conn.execute(
+            "UPDATE run_meta SET end_time = ?1, interrupted = ?2 WHERE id = ?3",
+            params![end_time, interrupted, self.run_id],
+        ).context("Failed to UPDATE run_meta in finish")?;
+
         let _ = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_| Ok(()));
         Ok(())
     }
@@ -145,11 +185,10 @@ fn format_bytes(bytes: u64) -> String {
 fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>) -> Result<(String, u64)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
-    let mut buffer = [0u8; 16384]; // 16KB chunks
+    let mut buffer = [0u8; 16384]; 
     let mut total_size = 0u64;
 
     loop {
-        // Fast shutdown check during heavy I/O
         if !running.load(Ordering::Relaxed) {
             return Err(anyhow!("Interrupted"));
         }
@@ -168,7 +207,7 @@ fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>) -> Result<
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.csv_path.is_none() && args.db_path.is_none() {
-        eprintln!("Error: Provide --csv-path or --db-path.");
+        eprintln!("Error: Provide --csv-path (-c) or --db-path (-d).");
         std::process::exit(1);
     }
 
@@ -191,6 +230,7 @@ fn main() -> Result<()> {
         let csv_path = args.csv_path.clone();
         let top_dir = args.top_dir.clone();
         let running_flag = running.clone();
+        
         move || -> Result<()> {
             let mut recorder: Box<dyn Recorder> = if let Some(p) = csv_path {
                 Box::new(CsvRecorder::new(&p, &top_dir)?)
@@ -200,25 +240,30 @@ fn main() -> Result<()> {
 
             while let Ok(msg) = rec_rx.recv() {
                 if let Some(record) = msg {
-                    if let Err(e) = recorder.record(record) { eprintln!("Recorder error: {}", e); }
+                    if let Err(e) = recorder.record(record) {
+                        eprintln!("Recorder error: {}", e);
+                    }
                 } else { break; }
             }
-            recorder.finish(!running_flag.load(Ordering::SeqCst))
+
+            let interrupted = !running_flag.load(Ordering::SeqCst);
+            recorder.finish(interrupted).context("Failed during recorder finish")?;
+            Ok(())
         }
     });
 
-    // 2. Ticker Thread: MODIFIED for Instant vs Average Rate
+    // 2. Ticker Thread with Instant and Average Rates
     let ticker_handle = thread::spawn({
         let is_tty = atty::is(atty::Stream::Stdout);
         let running_flag = running.clone();
         move || {
             let mut total_files = 0u64;
             let mut total_bytes = 0u64;
-            let mut last_tick_time = Instant::now(); // For instant rate calc
+            let mut last_tick_time = Instant::now();
             let mut stdout = io::stdout();
 
             while running_flag.load(Ordering::Relaxed) {
-                let mut sample_bytes = 0u64; // Bytes in this specific sample window
+                let mut sample_bytes = 0u64;
                 let mut had_update = false;
 
                 loop {
@@ -226,7 +271,7 @@ fn main() -> Result<()> {
                         Ok(StatUpdate::FileProcessed(b)) => {
                             total_files += 1;
                             total_bytes += b;
-                            sample_bytes += b; // Accumulate bytes for instant rate
+                            sample_bytes += b;
                             had_update = true;
                         },
                         Err(TryRecvError::Empty) => break,
@@ -239,8 +284,6 @@ fn main() -> Result<()> {
                 last_tick_time = now;
 
                 let elapsed = global_start.elapsed().as_secs_f64();
-                
-                // Calculate rates
                 let avg_rate = if elapsed > 0.1 { total_bytes as f64 / elapsed } else { 0.0 };
                 let inst_rate = if tick_duration > 0.0 { sample_bytes as f64 / tick_duration } else { 0.0 };
 
@@ -261,6 +304,7 @@ fn main() -> Result<()> {
                 } else if had_update {
                     println!("{}", msg);
                 }
+
                 thread::sleep(Duration::from_millis(100));
             }
         }
@@ -293,7 +337,7 @@ fn main() -> Result<()> {
                             sha1,
                         }));
                     }
-                    Err(_) => { // Quiet on interruption
+                    Err(_) => {
                         if !running_flag.load(Ordering::Relaxed) { break; }
                     }
                 }
@@ -304,6 +348,7 @@ fn main() -> Result<()> {
     // 4. Main Thread: Walk Directory
     for entry in WalkDir::new(&args.top_dir) {
         if !running.load(Ordering::SeqCst) { break; }
+
         if let Ok(e) = entry {
             if e.file_type().is_file() {
                 if path_tx.send(e.path().to_path_buf()).is_err() { break; }
@@ -312,17 +357,17 @@ fn main() -> Result<()> {
     }
 
     // Shutdown Sequence
-    drop(path_tx);
+    drop(path_tx); 
     for h in worker_handles { let _ = h.join(); }
-    drop(rec_tx);
-    drop(stat_tx);
+    drop(rec_tx); 
+    drop(stat_tx); 
+
     let _ = ticker_handle.join();
     if atty::is(atty::Stream::Stdout) { println!(); }
 
     match rec_handle.join() {
-        Ok(Ok(_)) => (),
-        Ok(Err(e)) => eprintln!("Recorder error: {:#}", e),
-        Err(_) => eprintln!("Recorder panicked"),
+        Ok(result) => { if let Err(e) = result { eprintln!("Recorder Thread Failed: {:#}", e); } }
+        Err(e) => { eprintln!("Recorder Thread Panicked: {:?}", e); }
     }
 
     Ok(())
