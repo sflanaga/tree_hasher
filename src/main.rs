@@ -230,8 +230,6 @@ fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>) -> Result<
     Ok((hex::encode(hash), total_size))
 }
 
-// --- Main ---
-
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.csv_path.is_none() && args.db_path.is_none() {
@@ -266,12 +264,15 @@ fn main() -> Result<()> {
                 Box::new(SqliteRecorder::new(db_path.as_ref().unwrap(), &top_dir)?)
             };
 
-            while let Ok(msg) = rec_rx.recv() {
-                if let Some(record) = msg {
-                    if let Err(e) = recorder.record(record) {
-                        eprintln!("Recorder error: {}", e);
+            loop {
+                match rec_rx.recv() {
+                    Ok(Some(record)) => {
+                        if let Err(e) = recorder.record(record) {
+                            eprintln!("Recorder error: {}", e);
+                        }
                     }
-                } else { break; }
+                    Ok(None) | Err(_) => break,
+                }
             }
 
             let interrupted = !running_flag.load(Ordering::SeqCst);
@@ -293,8 +294,6 @@ fn main() -> Result<()> {
             let mut stdout = io::stdout();
 
             while running_flag.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(interval));
-
                 let (total_files, total_bytes) = stats.get_snapshot();
                 
                 let now = Instant::now();
@@ -325,6 +324,16 @@ fn main() -> Result<()> {
                 } else {
                     println!("{}", msg);
                 }
+
+                // Check running flag more frequently during sleep
+                let sleep_ms = interval;
+                let check_interval = 50; // Check every 50ms
+                let mut slept = 0;
+                while slept < sleep_ms && running_flag.load(Ordering::Relaxed) {
+                    let sleep_chunk = check_interval.min(sleep_ms - slept);
+                    thread::sleep(Duration::from_millis(sleep_chunk));
+                    slept += sleep_chunk;
+                }
             }
         }
     });
@@ -349,12 +358,15 @@ fn main() -> Result<()> {
                 match compute_sha1_interruptible(&path, &running_flag) {
                     Ok((sha1, size)) => {
                         stats.record_file(size);
-                        let _ = r_tx.send(Some(FileRecord {
+                        // If send fails, it means recorder is gone - just exit
+                        if r_tx.send(Some(FileRecord {
                             path: path.to_string_lossy().to_string(),
                             size,
                             modified: modified_time,
                             sha1,
-                        }));
+                        })).is_err() {
+                            break;
+                        }
                     }
                     Err(_) => {
                         if !running_flag.load(Ordering::Relaxed) { break; }
@@ -370,23 +382,64 @@ fn main() -> Result<()> {
 
         if let Ok(e) = entry {
             if e.file_type().is_file() {
-                if path_tx.send(e.path().to_path_buf()).is_err() { break; }
+                let path = e.path().to_path_buf();
+                
+                // Use send_timeout so we can check running flag periodically
+                loop {
+                    if !running.load(Ordering::SeqCst) { break; }
+                    
+                    match path_tx.send_timeout(path.clone(), Duration::from_millis(100)) {
+                        Ok(_) => break, // Successfully sent
+                        Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
+                            // Timeout, check running flag and retry
+                            continue;
+                        }
+                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                            // Channel closed, workers are done
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
+    // this "fixes" the not stopping issue but makes the prograam think it stopped ClearType
+    // Is there a more natural way for it to shutdown these other threads.
+    //running.store(false, Ordering::SeqCst);
 
+    if ( args.verbosity > 0) { 
+        println!("Done walking tree");
+    }
     // Shutdown Sequence
-    drop(path_tx); 
+    drop(path_tx); // Signal workers: no more paths coming
+    
+    // Wait for all workers to finish their current files
+    //
+    if ( args.verbosity > 0) { 
+        println!("joining workers");
+    }
+    // seems to get stuck here after walking is done
     for h in worker_handles { let _ = h.join(); }
+    
+    // Send termination signal to recorder, then drop our sender
+    let _ = rec_tx.send(None);
     drop(rec_tx); 
-
+    
+    // Wait for recorder to finish writing all records and close DB properly
+    match rec_handle.join() {
+        Ok(result) => { 
+            if let Err(e) = result { 
+                eprintln!("Recorder Thread Failed: {:#}", e); 
+            } 
+        }
+        Err(e) => { 
+            eprintln!("Recorder Thread Panicked: {:?}", e); 
+        }
+    }
+    
+    // Finally wait for ticker to exit and print final newline
     let _ = ticker_handle.join();
     if atty::is(atty::Stream::Stdout) { println!(); }
-
-    match rec_handle.join() {
-        Ok(result) => { if let Err(e) = result { eprintln!("Recorder Thread Failed: {:#}", e); } }
-        Err(e) => { eprintln!("Recorder Thread Panicked: {:?}", e); }
-    }
 
     Ok(())
 }
