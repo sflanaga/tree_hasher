@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser};
-use crossbeam_channel::{bounded, TryRecvError};
+use crossbeam_channel::{bounded};
 use crossterm::{
     cursor,
     terminal::{Clear, ClearType},
@@ -11,7 +11,7 @@ use sha1::{Digest, Sha1};
 use std::fs::{self, File};
 use std::io::{self, Write, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,8 +52,31 @@ struct FileRecord {
     sha1: String,
 }
 
-enum StatUpdate {
-    FileProcessed(u64),
+#[derive(Clone)]
+struct Stats {
+    files_processed: Arc<AtomicU64>,
+    bytes_processed: Arc<AtomicU64>,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            files_processed: Arc::new(AtomicU64::new(0)),
+            bytes_processed: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn record_file(&self, bytes: u64) {
+        self.files_processed.fetch_add(1, Ordering::Relaxed);
+        self.bytes_processed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn get_snapshot(&self) -> (u64, u64) {
+        (
+            self.files_processed.load(Ordering::Relaxed),
+            self.bytes_processed.load(Ordering::Relaxed),
+        )
+    }
 }
 
 // --- Recorder Trait & Implementations ---
@@ -219,6 +242,7 @@ fn main() -> Result<()> {
     let worker_count = args.workers.unwrap_or_else(|| (num_cpus::get() / 2).max(1));
     let global_start = Instant::now();
     let running = Arc::new(AtomicBool::new(true));
+    let stats = Stats::new();
 
     let r = running.clone();
     ctrlc::set_handler(move || {
@@ -227,7 +251,6 @@ fn main() -> Result<()> {
 
     let (path_tx, path_rx) = bounded::<PathBuf>(1024);
     let (rec_tx, rec_rx) = bounded::<Option<FileRecord>>(1024);
-    let (stat_tx, stat_rx) = bounded::<StatUpdate>(1024);
 
     // 1. Recorder Thread
     let rec_handle = thread::spawn({
@@ -261,37 +284,29 @@ fn main() -> Result<()> {
     let ticker_handle = thread::spawn({
         let is_tty = atty::is(atty::Stream::Stdout);
         let running_flag = running.clone();
+        let stats = stats.clone();
         let interval = args.interval;
+        
         move || {
-            let mut total_files = 0u64;
-            let mut total_bytes = 0u64;
             let mut last_tick_time = Instant::now();
+            let mut last_bytes = 0u64;
             let mut stdout = io::stdout();
 
             while running_flag.load(Ordering::Relaxed) {
-                let mut sample_bytes = 0u64;
-                let mut had_update = false;
+                thread::sleep(Duration::from_millis(interval));
 
-                loop {
-                    match stat_rx.try_recv() {
-                        Ok(StatUpdate::FileProcessed(b)) => {
-                            total_files += 1;
-                            total_bytes += b;
-                            sample_bytes += b;
-                            had_update = true;
-                        },
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return,
-                    }
-                }
-
+                let (total_files, total_bytes) = stats.get_snapshot();
+                
                 let now = Instant::now();
                 let tick_duration = now.duration_since(last_tick_time).as_secs_f64();
                 last_tick_time = now;
 
                 let elapsed = global_start.elapsed().as_secs_f64();
                 let avg_rate = if elapsed > 0.1 { total_bytes as f64 / elapsed } else { 0.0 };
+                
+                let sample_bytes = total_bytes.saturating_sub(last_bytes);
                 let inst_rate = if tick_duration > 0.0 { sample_bytes as f64 / tick_duration } else { 0.0 };
+                last_bytes = total_bytes;
 
                 let msg = format!(
                     "Time: {:.1}s | Files: {} | Size: {} | Avg: {}/s | Inst: {}/s",
@@ -307,11 +322,9 @@ fn main() -> Result<()> {
                     let _ = stdout.execute(cursor::MoveToColumn(0));
                     let _ = write!(stdout, "{}", msg);
                     let _ = stdout.flush();
-                } else if had_update {
+                } else {
                     println!("{}", msg);
                 }
-
-                thread::sleep(Duration::from_millis(interval));
             }
         }
     });
@@ -321,7 +334,7 @@ fn main() -> Result<()> {
     for _ in 0..worker_count {
         let p_rx = path_rx.clone();
         let r_tx = rec_tx.clone();
-        let s_tx = stat_tx.clone();
+        let stats = stats.clone();
         let running_flag = running.clone();
         let verbosity = args.verbosity;
 
@@ -335,7 +348,7 @@ fn main() -> Result<()> {
 
                 match compute_sha1_interruptible(&path, &running_flag) {
                     Ok((sha1, size)) => {
-                        let _ = s_tx.send(StatUpdate::FileProcessed(size));
+                        stats.record_file(size);
                         let _ = r_tx.send(Some(FileRecord {
                             path: path.to_string_lossy().to_string(),
                             size,
@@ -366,7 +379,6 @@ fn main() -> Result<()> {
     drop(path_tx); 
     for h in worker_handles { let _ = h.join(); }
     drop(rec_tx); 
-    drop(stat_tx); 
 
     let _ = ticker_handle.join();
     if atty::is(atty::Stream::Stdout) { println!(); }
