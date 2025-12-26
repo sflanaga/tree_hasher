@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser};
-use crossbeam_channel::{bounded};
+use crossbeam_channel::{bounded, SendTimeoutError};
 use crossterm::{
     cursor,
     terminal::{Clear, ClearType},
@@ -124,7 +124,6 @@ impl SqliteRecorder {
         conn.query_row("PRAGMA journal_mode = WAL;", [], |_| Ok(())).context("Failed to set WAL")?;
         conn.execute("PRAGMA synchronous = NORMAL;", []).context("Failed to set synchronous")?;
 
-        // run_meta stores the context of the run (root directory)
         conn.execute(
             "CREATE TABLE IF NOT EXISTS run_meta (
                 id INTEGER PRIMARY KEY,
@@ -136,7 +135,6 @@ impl SqliteRecorder {
             [],
         ).context("Failed to create run_meta table")?;
 
-        // files table stores full paths as-is
         conn.execute(
             "CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY,
@@ -239,7 +237,12 @@ fn main() -> Result<()> {
 
     let worker_count = args.workers.unwrap_or_else(|| (num_cpus::get() / 2).max(1));
     let global_start = Instant::now();
+    
+    // Flag for Ctrl-C interrupts
     let running = Arc::new(AtomicBool::new(true));
+    // Flag for natural completion
+    let done = Arc::new(AtomicBool::new(false));
+    
     let stats = Stats::new();
 
     let r = running.clone();
@@ -275,16 +278,19 @@ fn main() -> Result<()> {
                 }
             }
 
+            // Recorder knows if it was interrupted solely by the running flag
+            // If running is true, it means we finished naturally (received None)
             let interrupted = !running_flag.load(Ordering::SeqCst);
             recorder.finish(interrupted).context("Failed during recorder finish")?;
             Ok(())
         }
     });
 
-    // 2. Ticker Thread with Instant and Average Rates
+    // 2. Ticker Thread
     let ticker_handle = thread::spawn({
         let is_tty = atty::is(atty::Stream::Stdout);
         let running_flag = running.clone();
+        let done_flag = done.clone(); // Pass done flag to ticker
         let stats = stats.clone();
         let interval = args.interval;
         
@@ -293,7 +299,8 @@ fn main() -> Result<()> {
             let mut last_bytes = 0u64;
             let mut stdout = io::stdout();
 
-            while running_flag.load(Ordering::Relaxed) {
+            // Run while NOT interrupted AND NOT done
+            while running_flag.load(Ordering::Relaxed) && !done_flag.load(Ordering::Relaxed) {
                 let (total_files, total_bytes) = stats.get_snapshot();
                 
                 let now = Instant::now();
@@ -325,11 +332,13 @@ fn main() -> Result<()> {
                     println!("{}", msg);
                 }
 
-                // Check running flag more frequently during sleep
                 let sleep_ms = interval;
-                let check_interval = 50; // Check every 50ms
+                let check_interval = 50;
                 let mut slept = 0;
-                while slept < sleep_ms && running_flag.load(Ordering::Relaxed) {
+                while slept < sleep_ms 
+                      && running_flag.load(Ordering::Relaxed) 
+                      && !done_flag.load(Ordering::Relaxed) 
+                {
                     let sleep_chunk = check_interval.min(sleep_ms - slept);
                     thread::sleep(Duration::from_millis(sleep_chunk));
                     slept += sleep_chunk;
@@ -345,7 +354,7 @@ fn main() -> Result<()> {
         let r_tx = rec_tx.clone();
         let stats = stats.clone();
         let running_flag = running.clone();
-        let verbosity = args.verbosity;
+        // let verbosity = args.verbosity; // Unused in loop
 
         worker_handles.push(thread::spawn(move || {
             for path in p_rx {
@@ -358,17 +367,28 @@ fn main() -> Result<()> {
                 match compute_sha1_interruptible(&path, &running_flag) {
                     Ok((sha1, size)) => {
                         stats.record_file(size);
-                        // If send fails, it means recorder is gone - just exit
-                        if r_tx.send(Some(FileRecord {
+                        let record = FileRecord {
                             path: path.to_string_lossy().to_string(),
                             size,
                             modified: modified_time,
                             sha1,
-                        })).is_err() {
-                            break;
+                        };
+
+                        // CHANGE: Use send_timeout to prevent deadlock if recorder is slow/stuck
+                        loop {
+                            match r_tx.send_timeout(Some(record.clone()), Duration::from_millis(200)) {
+                                Ok(_) => break,
+                                Err(SendTimeoutError::Timeout(_)) => {
+                                    // If timeout, check if we've been interrupted
+                                    if !running_flag.load(Ordering::Relaxed) { return; }
+                                    // Otherwise loop and try again
+                                }
+                                Err(SendTimeoutError::Disconnected(_)) => return, // Recorder is gone
+                            }
                         }
                     }
                     Err(_) => {
+                        // Likely interrupted during SHA1 calc
                         if !running_flag.load(Ordering::Relaxed) { break; }
                     }
                 }
@@ -384,48 +404,44 @@ fn main() -> Result<()> {
             if e.file_type().is_file() {
                 let path = e.path().to_path_buf();
                 
-                // Use send_timeout so we can check running flag periodically
                 loop {
                     if !running.load(Ordering::SeqCst) { break; }
                     
                     match path_tx.send_timeout(path.clone(), Duration::from_millis(100)) {
-                        Ok(_) => break, // Successfully sent
-                        Err(crossbeam_channel::SendTimeoutError::Timeout(_)) => {
-                            // Timeout, check running flag and retry
-                            continue;
-                        }
-                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                            // Channel closed, workers are done
-                            break;
-                        }
+                        Ok(_) => break, 
+                        Err(SendTimeoutError::Timeout(_)) => continue,
+                        Err(SendTimeoutError::Disconnected(_)) => break,
                     }
                 }
             }
         }
     }
-    // this "fixes" the not stopping issue but makes the prograam think it stopped ClearType
-    // Is there a more natural way for it to shutdown these other threads.
-    //running.store(false, Ordering::SeqCst);
 
-    if ( args.verbosity > 0) { 
-        println!("Done walking tree");
-    }
-    // Shutdown Sequence
-    drop(path_tx); // Signal workers: no more paths coming
+    if args.verbosity > 0 { println!("\nDone walking tree"); }
+
+    // --- Shutdown Sequence ---
+
+    // 1. Stop sending paths. Workers will finish their current items and exit `for` loop.
+    drop(path_tx); 
     
-    // Wait for all workers to finish their current files
-    //
-    if ( args.verbosity > 0) { 
-        println!("joining workers");
-    }
-    // seems to get stuck here after walking is done
+    // 2. Wait for all workers to finish.
+    if args.verbosity > 0 { println!("Joining workers..."); }
     for h in worker_handles { let _ = h.join(); }
+
+    // 3. Workers are done. Now we can safely stop the Ticker.
+    //    We set `done` to true so the Ticker loop exits naturally.
+    done.store(true, Ordering::SeqCst);
     
-    // Send termination signal to recorder, then drop our sender
+    // 4. Signal Recorder to finish.
     let _ = rec_tx.send(None);
     drop(rec_tx); 
     
-    // Wait for recorder to finish writing all records and close DB properly
+    // 5. Join Ticker first (so it stops printing over things)
+    let _ = ticker_handle.join();
+    if atty::is(atty::Stream::Stdout) { println!(); }
+    
+    // 6. Join Recorder (it might take a moment to commit/checkpoint WAL)
+    if args.verbosity > 0 { println!("Finalizing DB..."); }
     match rec_handle.join() {
         Ok(result) => { 
             if let Err(e) = result { 
@@ -436,10 +452,6 @@ fn main() -> Result<()> {
             eprintln!("Recorder Thread Panicked: {:?}", e); 
         }
     }
-    
-    // Finally wait for ticker to exit and print final newline
-    let _ = ticker_handle.join();
-    if atty::is(atty::Stream::Stdout) { println!(); }
 
     Ok(())
 }
