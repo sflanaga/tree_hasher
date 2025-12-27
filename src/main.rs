@@ -222,17 +222,16 @@ fn format_bytes(bytes: u64) -> String {
     else { format!("{} B", bytes) }
 }
 
-fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>) -> Result<(String, u64)> {
+fn compute_sha1_interruptible(path: &Path, running: &Arc<AtomicBool>, buffer: &mut [u8]) -> Result<(String, u64)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha1::new();
-    let mut buffer = [0u8; 16384]; 
     let mut total_size = 0u64;
 
     loop {
         if !running.load(Ordering::Relaxed) {
             return Err(anyhow!("Interrupted"));
         }
-        let n = file.read(&mut buffer)?;
+        let n = file.read(buffer)?;
         if n == 0 { break; }
         hasher.update(&buffer[..n]);
         total_size += n as u64;
@@ -367,6 +366,9 @@ fn main() -> Result<()> {
         let running_flag = running.clone();
 
         worker_handles.push(thread::spawn(move || {
+            // Allocation happens ONCE per thread on the heap
+            let mut reusable_buffer = vec![0u8; 256 * 1024];
+
             for path in p_rx {
                 if !running_flag.load(Ordering::Relaxed) { break; }
 
@@ -392,7 +394,7 @@ fn main() -> Result<()> {
 
                 // NEW: Start timer for SHA1 calculation
                 let start_time = Instant::now();
-                match compute_sha1_interruptible(&path, &running_flag) {
+                match compute_sha1_interruptible(&path, &running_flag, &mut reusable_buffer) {
                     Ok((sha1, size)) => {
                         // CHANGED: Calculate elapsed nanoseconds
                         let sha1_time_ns = start_time.elapsed().as_nanos() as u64;
