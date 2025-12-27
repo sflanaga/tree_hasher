@@ -54,7 +54,7 @@ struct FileRecord {
     size: u64,
     modified: String,
     sha1: String,
-    calc_micros: u64, // NEW: Time taken to hash in microseconds
+    sha1_time_ns: u64, // CHANGED: Field name and unit to nanoseconds
 }
 
 #[derive(Clone)]
@@ -110,7 +110,7 @@ impl Recorder for CsvRecorder {
             &entry.size.to_string(), 
             &entry.modified, 
             &entry.sha1,
-            &entry.calc_micros.to_string() // NEW: Write micros to CSV
+            &entry.sha1_time_ns.to_string() // CHANGED: Output nanoseconds
         ])?;
         Ok(())
     }
@@ -146,7 +146,7 @@ impl SqliteRecorder {
             [],
         ).context("Failed to create run_meta table")?;
 
-        // NEW: Added calc_micros column
+        // CHANGED: Table column name to sha1_time_ns
         conn.execute(
             "CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY,
@@ -155,7 +155,7 @@ impl SqliteRecorder {
                 size_bytes INTEGER,
                 modified_time TEXT,
                 sha1 TEXT,
-                calc_micros INTEGER, 
+                sha1_time_ns INTEGER, 
                 FOREIGN KEY(run_id) REFERENCES run_meta(id)
             )",
             [],
@@ -186,10 +186,10 @@ impl SqliteRecorder {
 
 impl Recorder for SqliteRecorder {
     fn record(&mut self, entry: FileRecord) -> Result<()> {
-        // NEW: Insert calc_micros
+        // CHANGED: Insert sha1_time_ns
         self.conn.execute(
-            "INSERT INTO files (run_id, path, size_bytes, modified_time, sha1, calc_micros) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![self.run_id, entry.path, entry.size, entry.modified, entry.sha1, entry.calc_micros],
+            "INSERT INTO files (run_id, path, size_bytes, modified_time, sha1, sha1_time_ns) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![self.run_id, entry.path, entry.size, entry.modified, entry.sha1, entry.sha1_time_ns],
         )?;
         self.pending_records += 1;
         self.check_commit(false)?;
@@ -394,8 +394,8 @@ fn main() -> Result<()> {
                 let start_time = Instant::now();
                 match compute_sha1_interruptible(&path, &running_flag) {
                     Ok((sha1, size)) => {
-                        // NEW: Calculate elapsed microseconds
-                        let calc_micros = start_time.elapsed().as_micros() as u64;
+                        // CHANGED: Calculate elapsed nanoseconds
+                        let sha1_time_ns = start_time.elapsed().as_nanos() as u64;
 
                         stats.record_file(size);
                         let record = FileRecord {
@@ -403,7 +403,7 @@ fn main() -> Result<()> {
                             size,
                             modified: modified_time,
                             sha1,
-                            calc_micros, // NEW: Add to record
+                            sha1_time_ns, // CHANGED: Added nanoseconds to record
                         };
 
                         loop {
