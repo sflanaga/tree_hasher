@@ -50,6 +50,7 @@ struct FileRecord {
     size: u64,
     modified: String,
     sha1: String,
+    calc_micros: u64, // NEW: Time taken to hash in microseconds
 }
 
 #[derive(Clone)]
@@ -100,7 +101,13 @@ impl CsvRecorder {
 
 impl Recorder for CsvRecorder {
     fn record(&mut self, entry: FileRecord) -> Result<()> {
-        self.writer.write_record(&[&entry.path, &entry.size.to_string(), &entry.modified, &entry.sha1])?;
+        self.writer.write_record(&[
+            &entry.path, 
+            &entry.size.to_string(), 
+            &entry.modified, 
+            &entry.sha1,
+            &entry.calc_micros.to_string() // NEW: Write micros to CSV
+        ])?;
         Ok(())
     }
     fn finish(&mut self, _interrupted: bool) -> Result<()> {
@@ -135,6 +142,7 @@ impl SqliteRecorder {
             [],
         ).context("Failed to create run_meta table")?;
 
+        // NEW: Added calc_micros column
         conn.execute(
             "CREATE TABLE IF NOT EXISTS files (
                 id INTEGER PRIMARY KEY,
@@ -143,6 +151,7 @@ impl SqliteRecorder {
                 size_bytes INTEGER,
                 modified_time TEXT,
                 sha1 TEXT,
+                calc_micros INTEGER, 
                 FOREIGN KEY(run_id) REFERENCES run_meta(id)
             )",
             [],
@@ -173,9 +182,10 @@ impl SqliteRecorder {
 
 impl Recorder for SqliteRecorder {
     fn record(&mut self, entry: FileRecord) -> Result<()> {
+        // NEW: Insert calc_micros
         self.conn.execute(
-            "INSERT INTO files (run_id, path, size_bytes, modified_time, sha1) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![self.run_id, entry.path, entry.size, entry.modified, entry.sha1],
+            "INSERT INTO files (run_id, path, size_bytes, modified_time, sha1, calc_micros) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![self.run_id, entry.path, entry.size, entry.modified, entry.sha1, entry.calc_micros],
         )?;
         self.pending_records += 1;
         self.check_commit(false)?;
@@ -278,8 +288,6 @@ fn main() -> Result<()> {
                 }
             }
 
-            // Recorder knows if it was interrupted solely by the running flag
-            // If running is true, it means we finished naturally (received None)
             let interrupted = !running_flag.load(Ordering::SeqCst);
             recorder.finish(interrupted).context("Failed during recorder finish")?;
             Ok(())
@@ -290,7 +298,7 @@ fn main() -> Result<()> {
     let ticker_handle = thread::spawn({
         let is_tty = atty::is(atty::Stream::Stdout);
         let running_flag = running.clone();
-        let done_flag = done.clone(); // Pass done flag to ticker
+        let done_flag = done.clone();
         let stats = stats.clone();
         let interval = args.interval;
         
@@ -299,7 +307,6 @@ fn main() -> Result<()> {
             let mut last_bytes = 0u64;
             let mut stdout = io::stdout();
 
-            // Run while NOT interrupted AND NOT done
             while running_flag.load(Ordering::Relaxed) && !done_flag.load(Ordering::Relaxed) {
                 let (total_files, total_bytes) = stats.get_snapshot();
                 
@@ -354,7 +361,6 @@ fn main() -> Result<()> {
         let r_tx = rec_tx.clone();
         let stats = stats.clone();
         let running_flag = running.clone();
-        // let verbosity = args.verbosity; // Unused in loop
 
         worker_handles.push(thread::spawn(move || {
             for path in p_rx {
@@ -364,31 +370,33 @@ fn main() -> Result<()> {
                     .map(|t| { let dt: chrono::DateTime<chrono::Utc> = t.into(); dt.to_rfc3339() })
                     .unwrap_or_else(|_| "Unknown".to_string());
 
+                // NEW: Start timer for SHA1 calculation
+                let start_time = Instant::now();
                 match compute_sha1_interruptible(&path, &running_flag) {
                     Ok((sha1, size)) => {
+                        // NEW: Calculate elapsed microseconds
+                        let calc_micros = start_time.elapsed().as_micros() as u64;
+
                         stats.record_file(size);
                         let record = FileRecord {
                             path: path.to_string_lossy().to_string(),
                             size,
                             modified: modified_time,
                             sha1,
+                            calc_micros, // NEW: Add to record
                         };
 
-                        // CHANGE: Use send_timeout to prevent deadlock if recorder is slow/stuck
                         loop {
                             match r_tx.send_timeout(Some(record.clone()), Duration::from_millis(200)) {
                                 Ok(_) => break,
                                 Err(SendTimeoutError::Timeout(_)) => {
-                                    // If timeout, check if we've been interrupted
                                     if !running_flag.load(Ordering::Relaxed) { return; }
-                                    // Otherwise loop and try again
                                 }
-                                Err(SendTimeoutError::Disconnected(_)) => return, // Recorder is gone
+                                Err(SendTimeoutError::Disconnected(_)) => return,
                             }
                         }
                     }
                     Err(_) => {
-                        // Likely interrupted during SHA1 calc
                         if !running_flag.load(Ordering::Relaxed) { break; }
                     }
                 }
@@ -420,27 +428,19 @@ fn main() -> Result<()> {
     if args.verbosity > 0 { println!("\nDone walking tree"); }
 
     // --- Shutdown Sequence ---
-
-    // 1. Stop sending paths. Workers will finish their current items and exit `for` loop.
     drop(path_tx); 
     
-    // 2. Wait for all workers to finish.
     if args.verbosity > 0 { println!("Joining workers..."); }
     for h in worker_handles { let _ = h.join(); }
 
-    // 3. Workers are done. Now we can safely stop the Ticker.
-    //    We set `done` to true so the Ticker loop exits naturally.
     done.store(true, Ordering::SeqCst);
     
-    // 4. Signal Recorder to finish.
     let _ = rec_tx.send(None);
     drop(rec_tx); 
     
-    // 5. Join Ticker first (so it stops printing over things)
     let _ = ticker_handle.join();
     if atty::is(atty::Stream::Stdout) { println!(); }
     
-    // 6. Join Recorder (it might take a moment to commit/checkpoint WAL)
     if args.verbosity > 0 { println!("Finalizing DB..."); }
     match rec_handle.join() {
         Ok(result) => { 
@@ -452,6 +452,18 @@ fn main() -> Result<()> {
             eprintln!("Recorder Thread Panicked: {:?}", e); 
         }
     }
+
+    // NEW: Final Stats Output
+    let (final_files, final_bytes) = stats.get_snapshot();
+    let total_duration = global_start.elapsed();
+    
+    println!("\n-------------------------------------------");
+    println!("Execution Summary");
+    println!("-------------------------------------------");
+    println!("Total Time:   {:.2?}", total_duration);
+    println!("Total Files:  {}", final_files);
+    println!("Total Size:   {}", format_bytes(final_bytes));
+    println!("-------------------------------------------");
 
     Ok(())
 }
