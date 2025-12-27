@@ -17,6 +17,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
+// Added for special file type filtering on Unix systems
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+
 // --- CLI Argument Parsing ---
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -366,7 +370,23 @@ fn main() -> Result<()> {
             for path in p_rx {
                 if !running_flag.load(Ordering::Relaxed) { break; }
 
-                let modified_time = fs::metadata(&path).and_then(|m| m.modified())
+                // Metadata safety check added
+                let metadata = match fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+
+                // Filter out non-regular files (pipes, devices, etc.) to prevent hanging
+                #[cfg(unix)]
+                {
+                    let ft = metadata.file_type();
+                    if ft.is_char_device() || ft.is_block_device() || ft.is_fifo() || ft.is_socket() {
+                        continue; 
+                    }
+                }
+                if !metadata.is_file() { continue; }
+
+                let modified_time = metadata.modified()
                     .map(|t| { let dt: chrono::DateTime<chrono::Utc> = t.into(); dt.to_rfc3339() })
                     .unwrap_or_else(|_| "Unknown".to_string());
 
@@ -405,11 +425,20 @@ fn main() -> Result<()> {
     }
 
     // 4. Main Thread: Walk Directory
-    for entry in WalkDir::new(&args.top_dir) {
+    // Updated filter to skip virtual filesystems and only send regular files
+    for entry in WalkDir::new(&args.top_dir)
+        .into_iter()
+        .filter_entry(|e| {
+            let path = e.path();
+            !(path.starts_with("/proc") || path.starts_with("/sys") || path.starts_with("/dev"))
+        }) 
+    {
         if !running.load(Ordering::SeqCst) { break; }
 
         if let Ok(e) = entry {
-            if e.file_type().is_file() {
+            let ft = e.file_type();
+            // Strictly hash regular files only, skip symlinks
+            if ft.is_file() && !ft.is_symlink() {
                 let path = e.path().to_path_buf();
                 
                 loop {
